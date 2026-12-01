@@ -243,6 +243,9 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(plist["KeepAlive"] as? Bool, false)
         XCTAssertEqual((plist["StartCalendarInterval"] as? [[String: Int]])?.count, 60)
         XCTAssertNil(plist["StartInterval"])
+        XCTAssertEqual(plist["ProcessType"] as? String, "Standard")
+        XCTAssertNil(plist["LowPriorityIO"])
+        XCTAssertNil(plist["Nice"])
     }
     func testScannerSkipsBuildCachesSymlinksAndDeduplicatesRoots() throws {
         let root = temporary.appendingPathComponent("Projects")

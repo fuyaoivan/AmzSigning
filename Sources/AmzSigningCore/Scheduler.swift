@@ -11,7 +11,9 @@ public enum Scheduler {
          // Calendar events coalesce across sleep and fire at wake. Idle ticks exit
          // after checking state and retention; discovery requires an explicit request.
          "StartCalendarInterval": (0..<60).map { ["Minute": $0] },
-         "ProcessType": "Background", "LowPriorityIO": true, "Nice": 10,
+         // Xcode prepares package checkouts and binary artifacts even for
+         // -showBuildSettings on a fresh DerivedData directory.
+         "ProcessType": "Standard",
          "KeepAlive": false, "ThrottleInterval": 30,
          "LimitLoadToSessionType": "Aqua", "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"]
     }

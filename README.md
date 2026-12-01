@@ -70,6 +70,8 @@
 
 当前用户的 LaunchAgent 使用 `RunAtLoad` 和分钟级 `StartCalendarInterval`。用户登录后补查，睡眠期间错过的日历事件由 macOS 在唤醒后合并触发。每次执行先检查状态与资源保留期限；根据缓存及更新状态完成必要的只读环境检查；无显式扫描请求或到期项目时退出，不连接设备或遍历项目目录。没有 `KeepAlive` 或常驻菜单栏进程，关闭最后一个设置窗口后应用退出。
 
+LaunchAgent 使用 macOS 标准任务优先级。Xcode 在新的 DerivedData 目录中读取构建设置时也会检出 Swift 包、解压二进制依赖。这些操作与后续编译使用相同的调度策略。
+
 设备通过 Apple `devicectl` 连接。同一可互通网络支持无线连接，也支持 USB。首次续签绑定唯一匹配的已配对 iPhone，重试不会自动换机。首次无线连接在 Xcode 的设备管理界面完成配对；已配对设备通过 CoreDevice 自动选择可用连接，不依赖旧版 `xcdevice enable`。Mac 关机、设备离线或 Apple 签名服务不可用时无法完成续签。
 
 ## 更新后的运行环境检查
