@@ -43,7 +43,8 @@ do {
         let renewDue = state.projects.contains { state.eligible($0, at: Date()) }
         let checker = XcodeToolchain(runner: runner) { runner.developerDirectory = $0 }
         let force = command == "devices" || command == "install-device" || command == "check" || command == "renew" || command == "retry" || command == "scan" || ((state.pendingScan != nil || renewDue) && state.toolchain?.issue == nil)
-        let ready = try ToolchainMonitor(store: store, checker: checker).prepare(force: force)
+        let allowInitialization = ["tick", "check", "renew", "retry"].contains(command)
+        let ready = try ToolchainMonitor(store: store, checker: checker).prepare(force: force, allowInitialization: allowInitialization)
         try deliverNotice(store: store, runner: runner)
         guard ready else {
             if command == "devices" || command == "install-device" { throw SetupRequired(try store.read().toolchain?.issue ?? .toolsUnavailable) }

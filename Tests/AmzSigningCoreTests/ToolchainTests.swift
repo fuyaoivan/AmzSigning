@@ -5,6 +5,13 @@ private final class StubToolchain: ToolchainChecking {
     var current = ToolchainSelection(fingerprint: "version-one", developerDirectory: "/Applications/Xcode.app/Contents/Developer", version: "27.0")
     var issue: SetupIssue?
     var inspections = 0
+    var initializations = 0
+    var initializationResult: SetupIssue?
+    func initializeComponents(_ selection: ToolchainSelection) throws -> SetupIssue? {
+        initializations += 1
+        issue = initializationResult
+        return issue
+    }
     var configured: [ToolchainSelection] = []
     var failure: Error?
     func selection() throws -> ToolchainSelection { current }
@@ -152,7 +159,7 @@ final class ToolchainTests: XCTestCase {
         XCTAssertFalse(runner.calls.flatMap { $0 }.contains("-runFirstLaunch"))
         XCTAssertFalse(runner.calls.flatMap { $0 }.contains("-license"))
     }
-    func testCommandLineToolsSelectionFallsBackToInstalledXcodeWithoutChangingSystemSelection() throws {
+    private func makeXcode() throws -> URL {
         let applications = root.appendingPathComponent("Applications")
         let contents = applications.appendingPathComponent("Xcode.app/Contents")
         let executable = contents.appendingPathComponent("Developer/usr/bin/xcodebuild")
@@ -161,6 +168,12 @@ final class ToolchainTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         let plist: [String: Any] = ["CFBundleIdentifier": "com.apple.dt.Xcode", "CFBundleShortVersionString": "27.0"]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+        return applications
+    }
+
+    func testCommandLineToolsSelectionFallsBackToInstalledXcodeWithoutChangingSystemSelection() throws {
+        let applications = try makeXcode()
+        let contents = applications.appendingPathComponent("Xcode.app/Contents")
         let runner = FakeRunner(); runner.handler = { _, _ in CommandOutput(status: 0, data: Data("/Library/Developer/CommandLineTools\n".utf8)) }
         var configured: String?
         let checker = XcodeToolchain(runner: runner, applications: [applications]) { configured = $0 }
@@ -169,6 +182,103 @@ final class ToolchainTests: XCTestCase {
         XCTAssertEqual(configured, selection.developerDirectory)
         XCTAssertEqual(runner.calls, [["/usr/bin/xcode-select", "-p"]])
     }
+    private func simulatedXcode(_ runner: FakeRunner, agreement: String, channel: String = "GM") throws -> XcodeToolchain {
+        let applications = try makeXcode()
+        let resources = applications.appendingPathComponent("Xcode.app/Contents/Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        let preferences = root.appendingPathComponent("preferences.plist")
+        try PropertyListSerialization.data(fromPropertyList: ["licenseType": channel, "licenseID": "test-current"],
+            format: .xml, options: 0).write(to: resources.appendingPathComponent("LicenseInfo.plist"))
+        try PropertyListSerialization.data(fromPropertyList: ["IDELastGMLicenseAgreedTo": agreement],
+            format: .xml, options: 0).write(to: preferences)
+        return XcodeToolchain(runner: runner, applications: [applications], preferences: preferences) { _ in }
+    }
+
+    func testLicenseMustMatchBothIdentifierAndChannel() throws {
+        for (agreement, channel) in [("test-previous", "GM"), ("test-current", "PTR"), ("test-current", "unknown")] {
+            let runner = FakeRunner()
+            let tools = try simulatedXcode(runner, agreement: agreement, channel: channel)
+            let result = try tools.initializeComponents(tools.selection())
+            XCTAssertEqual(result, channel == "unknown" ? .firstLaunch : .license)
+            XCTAssertFalse(runner.calls.flatMap { $0 }.contains("-runFirstLaunch"))
+        }
+    }
+
+    func testFailedLicenseCheckAndSelectionChangePreventInstallation() throws {
+        let runner = FakeRunner()
+        let tools = try simulatedXcode(runner, agreement: "test-current")
+        var selection = try tools.selection()
+        runner.handler = { _, args in CommandOutput(status: args == ["-license", "check"] ? 69 : 0, data: Data()) }
+        XCTAssertEqual(try tools.initializeComponents(selection), .license)
+        runner.handler = nil
+        selection.fingerprint = "replaced"
+        XCTAssertEqual(try tools.initializeComponents(selection), .toolsUnavailable)
+        XCTAssertFalse(runner.calls.flatMap { $0 }.contains("-runFirstLaunch"))
+    }
+
+    func testComponentInstallationRequiresFreshReadinessCheck() throws {
+        let runner = FakeRunner()
+        let tools = try simulatedXcode(runner, agreement: "test-current")
+        let selection = try tools.selection()
+        runner.handler = { _, args in
+            CommandOutput(status: args == ["-checkFirstLaunchStatus"] ? 69 : 0, data: Data())
+        }
+        XCTAssertEqual(try tools.initializeComponents(selection), .firstLaunch)
+        XCTAssertEqual(runner.calls.filter { $0.contains("-runFirstLaunch") }.count, 1)
+        XCTAssertEqual(runner.calls.last?.last, "-checkFirstLaunchStatus")
+        runner.handler = { _, args in
+            CommandOutput(status: 0, data: args.contains("iphoneos") ? Data("/SDK".utf8) : Data())
+        }
+        XCTAssertNil(try tools.initializeComponents(selection))
+        XCTAssertEqual(runner.calls.last?.last, "devicectl")
+        XCTAssertFalse(runner.calls.flatMap { $0 }.contains("accept"))
+    }
+
+    func testUpdateRecoveryResumesOverdueProjectsInSameRun() throws {
+        let projects = [project("One"), project("Two")]
+        try store.update { $0.projects = projects }
+        checker.issue = .firstLaunch
+        XCTAssertTrue(try monitor.prepare(allowInitialization: true, now: now))
+        XCTAssertEqual(checker.initializations, 1)
+        let state = try store.read()
+        XCTAssertNil(state.toolchain?.nextInitialization)
+        XCTAssertNil(state.notice)
+        XCTAssertEqual(state.projects, projects)
+        let engine = RenewalEngine(store: store, renewer: FakeRenewer())
+        XCTAssertEqual(try engine.execute(force: false, now: { self.now })?.successCount, 2)
+    }
+
+    func testInitializationBackoffSurvivesRestartAndAllowsManualRecovery() throws {
+        try store.update { $0.projects = [project()] }
+        checker.issue = .firstLaunch
+        checker.initializationResult = .firstLaunch
+        XCTAssertFalse(try monitor.prepare(allowInitialization: true, now: now))
+        XCTAssertEqual(try store.read().toolchain?.nextInitialization, now.addingTimeInterval(Timing.retry))
+        let restarted = ToolchainMonitor(store: store, checker: checker)
+        XCTAssertFalse(try restarted.prepare(force: true, allowInitialization: true, now: now.addingTimeInterval(300)))
+        XCTAssertEqual(checker.initializations, 1)
+        XCTAssertEqual(checker.inspections, 2)
+        XCTAssertFalse(try restarted.prepare(allowInitialization: true, now: now.addingTimeInterval(Timing.retry)))
+        XCTAssertEqual(checker.initializations, 2)
+        checker.issue = nil
+        XCTAssertTrue(try restarted.prepare(allowInitialization: true, now: now.addingTimeInterval(Timing.retry + 300)))
+        XCTAssertNil(try store.read().toolchain?.nextInitialization)
+        XCTAssertNil(try store.read().notice)
+    }
+
+    func testReadOnlyRequestsAndInactiveProjectsNeverInitialize() throws {
+        checker.issue = .firstLaunch
+        try store.update { $0.projects = [project()] }
+        XCTAssertFalse(try monitor.prepare(force: true, now: now))
+        try store.update { $0.mode = .away }
+        XCTAssertFalse(try monitor.prepare(force: true, allowInitialization: true, now: now))
+        try store.update { $0.mode = .automatic; $0.projects[0].enabled = false }
+        XCTAssertFalse(try monitor.prepare(force: true, allowInitialization: true, now: now))
+        try store.update { $0.projects[0].enabled = true; $0.projects[0].lastSuccess = nil }
+        XCTAssertFalse(try monitor.prepare(force: true, allowInitialization: true, now: now))
+        XCTAssertEqual(checker.initializations, 0)
+    }
+
     func testLockedPhoneIsNotMisdiagnosedAsMissingDeviceSupport() {
         let error = "The developer disk image could not be mounted on this device. The operation failed because the device was still locked."
         XCTAssertEqual(SetupIssue.classify(error), .deviceLocked)

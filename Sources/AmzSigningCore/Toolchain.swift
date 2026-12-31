@@ -78,6 +78,7 @@ public struct ToolchainHealth: Codable, Equatable {
     public var selection: ToolchainSelection
     public var checkedAt: Date
     public var issue: SetupIssue?
+    public var nextInitialization: Date?
     public var nextCheck: Date { checkedAt.addingTimeInterval(issue == nil ? Timing.retry : 5 * 60) }
 }
 
@@ -85,14 +86,19 @@ public protocol ToolchainChecking {
     func selection() throws -> ToolchainSelection
     func configure(_ selection: ToolchainSelection)
     func inspect(_ selection: ToolchainSelection) throws -> SetupIssue?
+    func initializeComponents(_ selection: ToolchainSelection) throws -> SetupIssue?
 }
 
 public final class XcodeToolchain: ToolchainChecking {
     private let runner: CommandRunning
     private let configureEnvironment: (String?) -> Void
     private let applications: [URL]
-    public init(runner: CommandRunning, applications: [URL]? = nil, configureEnvironment: @escaping (String?) -> Void) {
+    private let preferences: URL
+    public init(runner: CommandRunning, applications: [URL]? = nil,
+                preferences: URL = URL(fileURLWithPath: "/Library/Preferences/com.apple.dt.Xcode.plist"),
+                configureEnvironment: @escaping (String?) -> Void) {
         self.runner = runner; self.configureEnvironment = configureEnvironment
+        self.preferences = preferences
         self.applications = applications ?? [URL(fileURLWithPath: "/Applications"),
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
     }
@@ -116,7 +122,7 @@ public final class XcodeToolchain: ToolchainChecking {
         let info = contents.flatMap { Self.plist($0.appendingPathComponent("Info.plist")) } ?? [:]
         let version = info["CFBundleShortVersionString"] as? String
         let files = [contents?.appendingPathComponent("Info.plist"), contents?.appendingPathComponent("version.plist"),
-                     URL(fileURLWithPath: "/Library/Preferences/com.apple.dt.Xcode.plist")].compactMap { $0 }
+                     contents?.appendingPathComponent("Resources/LicenseInfo.plist"), preferences].compactMap { $0 }
         var identity = [active, developer?.path ?? "missing", ProcessInfo.processInfo.operatingSystemVersionString]
         for file in files {
             let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
@@ -135,6 +141,24 @@ public final class XcodeToolchain: ToolchainChecking {
             FileManager.default.isExecutableFile(atPath: developer.appendingPathComponent("usr/bin/xcodebuild").path)
     }
     public func configure(_ selection: ToolchainSelection) { configureEnvironment(selection.developerDirectory) }
+    // -runFirstLaunch can also agree to a license. Require a prior agreement
+    // for this exact Xcode channel and license before invoking it.
+    public func initializeComponents(_ selection: ToolchainSelection) throws -> SetupIssue? {
+        guard let developer = selection.developerDirectory else { return .xcodeMissing }
+        let licenseFile = URL(fileURLWithPath: developer).deletingLastPathComponent()
+            .appendingPathComponent("Resources/LicenseInfo.plist")
+        guard let license = Self.plist(licenseFile),
+              let channel = license["licenseType"] as? String, ["GM", "PTR"].contains(channel),
+              let id = license["licenseID"] as? String, !id.isEmpty else { return .firstLaunch }
+        guard Self.plist(preferences)?["IDELast\(channel)LicenseAgreedTo"] as? String == id else { return .license }
+        let check = try runner.run("/usr/bin/xcodebuild", ["-license", "check"], timeout: 15)
+        guard check.status == 0 else { return .license }
+        guard try self.selection() == selection else { return .toolsUnavailable }
+        let result = try runner.run("/usr/bin/xcodebuild", ["-runFirstLaunch"], timeout: 120)
+        guard result.status == 0 else { return SetupIssue.classify(result.text) ?? .firstLaunch }
+        return try inspect(selection)
+    }
+
     public func inspect(_ selection: ToolchainSelection) throws -> SetupIssue? {
         guard selection.developerDirectory != nil else { return .xcodeMissing }
         let version = try runner.run("/usr/bin/xcodebuild", ["-version"], timeout: 15)
@@ -154,19 +178,40 @@ public final class ToolchainMonitor {
     private let store: StateStore
     private let checker: ToolchainChecking
     public init(store: StateStore, checker: ToolchainChecking) { self.store = store; self.checker = checker }
-    /// Caller holds the worker lock. Readiness checks never build or contact a device.
-    public func prepare(force: Bool = false, now: Date = Date()) throws -> Bool {
+    /// Caller holds the worker lock. Discovery and device queries only inspect readiness.
+    public func prepare(force: Bool = false, allowInitialization: Bool = false, now: Date = Date()) throws -> Bool {
         let selection = try checker.selection()
         checker.configure(selection)
         let previous = try store.read().toolchain
         if !force, let previous, previous.selection == selection, now < previous.nextCheck {
             return previous.issue == nil
         }
-        let issue: SetupIssue?
+        var issue: SetupIssue?
         do { issue = try checker.inspect(selection) }
         catch { issue = SetupIssue.classify(error.localizedDescription) ?? .toolsUnavailable }
+        var nextInitialization = previous?.selection == selection ? previous?.nextInitialization : nil
+        if issue == .firstLaunch, let deadline = nextInitialization, now < deadline {
+            // A bare status code on the next probe should not obscure the license prompt.
+            if previous?.issue == .license { issue = .license }
+        } else if issue == .firstLaunch, allowInitialization {
+            // Reserve the retry before launching an installer, including across interruption.
+            var reserved = false
+            try store.update { state in
+                guard state.mode == .automatic, state.projects.contains(where: { $0.enabled && $0.lastSuccess != nil }) else { return }
+                nextInitialization = now.addingTimeInterval(Timing.retry)
+                state.toolchain = ToolchainHealth(selection: selection, checkedAt: now, issue: .firstLaunch,
+                                                  nextInitialization: nextInitialization)
+                reserved = true
+            }
+            if reserved {
+                do { issue = try checker.initializeComponents(selection) }
+                catch { issue = SetupIssue.classify(error.localizedDescription) ?? .firstLaunch }
+            }
+        }
+        if issue == nil { nextInitialization = nil }
         try store.update { state in
-            state.toolchain = ToolchainHealth(selection: selection, checkedAt: now, issue: issue)
+            state.toolchain = ToolchainHealth(selection: selection, checkedAt: now, issue: issue,
+                                              nextInitialization: nextInitialization)
             if let issue {
                 if state.notice?.issue != issue || (previous != nil && previous?.selection != selection) { state.notice = UserNotice(issue: issue) }
             } else {
